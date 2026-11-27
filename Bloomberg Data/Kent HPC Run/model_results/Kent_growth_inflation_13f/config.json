@@ -1,0 +1,48 @@
+{
+  "family": "Kent",
+  "K_GRID": [
+    1,
+    2,
+    3,
+    4,
+    5,
+    6,
+    7,
+    8,
+    9,
+    10
+  ],
+  "starts": 4,
+  "max_iter": 500,
+  "tolerance": 1e-06,
+  "min_effective": 5.0,
+  "seed": 42,
+  "variance_floor": 1e-06,
+  "kappa_cap": 10000.0,
+  "unimodality_margin": 1e-06,
+  "boundary_policy": "report, do not reject",
+  "selection": "highest validation Cartesian log likelihood among converged noncollapsed starts",
+  "data_rows": 5181,
+  "features": [
+    "SPXT Index",
+    "LT09TRUU Index",
+    "Credit 80/20",
+    "BCOMTR Index",
+    "BBDXT Index",
+    "SPVIXSTR Index",
+    "NDUEEGF Index",
+    "JPEIGLBL Index",
+    "GDDUWXUS Index",
+    "Market Growth (XLI/XLP)",
+    "Market Inflation (USSWIT2 Curncy)",
+    "Economic Growth (CFNAI)",
+    "Economic Inflation (Core PCE 3-month annualized)"
+  ],
+  "start": "2005-12-22",
+  "end": "2026-11-24",
+  "split_rows": {
+    "train": 3108,
+    "validation": 1036,
+    "test": 1037
+  }
+}

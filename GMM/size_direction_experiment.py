@@ -321,7 +321,8 @@ def weighted_regression(design, y, weights, return_method=False):
     except np.linalg.LinAlgError:
         pass
     root = np.sqrt(weights)
-    coef = np.linalg.lstsq(design*root[:, None], y*root, rcond=None)[0]
+    weighted_y = y * (root if y.ndim == 1 else root[:, None])
+    coef = np.linalg.lstsq(design*root[:, None], weighted_y, rcond=None)[0]
     return (coef, "svd") if return_method else coef
 
 
@@ -364,8 +365,10 @@ def fit_cylinder(y, u, linked, responsibilities=None, warm=None,
         fit = cylinder_m_step(y, u, r, linked, min_effective)
         likelihood = float(logsumexp(cylinder_component_logpdf(y, u, fit), axis=1).mean())
         improvement = likelihood-history[-1]
-        if not np.isfinite(likelihood) or improvement < -1e-8:
-            raise FloatingPointError(f"Nonfinite/decreasing EM likelihood: gain={improvement}")
+        if not np.isfinite(likelihood):
+            raise FloatingPointError(f"Nonfinite EM likelihood: gain={improvement}")
+        if improvement < -1e-8:
+            raise FloatingPointError(f"Decreasing EM likelihood: gain={improvement}")
         history.append(likelihood)
         if abs(improvement) < tol:
             converged = True
@@ -392,37 +395,116 @@ def make_initializations(x, k):
     return gaussian, cylindrical
 
 
-def gaussian_initial_parameters(x, labels, spec):
-    """Public GMM initialization arguments, equivalent to hard responsibilities."""
+def make_gmm_initializations(x, k, min_effective_fraction=0.01, start_count=None):
+    """Build seeded soft GMM starts from K-means distances in standardized space."""
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 2 or not np.isfinite(x).all() or x.shape[0] == 0:
+        raise ValueError("GMM initialization data must be a nonempty finite matrix")
+    if isinstance(k, (bool, np.bool_)) or not isinstance(k, (int, np.integer)):
+        raise ValueError("k must be a positive integer")
+    k = int(k)
+    if not 1 <= k <= len(x):
+        raise ValueError("k must be between one and the number of observations")
+    if (not np.isfinite(min_effective_fraction)
+            or min_effective_fraction <= 0 or min_effective_fraction > 1/k):
+        raise ValueError("min_effective_fraction must be positive and no greater than 1/k")
+    start_count = STARTS if start_count is None else start_count
+    if (isinstance(start_count, (bool, np.bool_))
+            or not isinstance(start_count, (int, np.integer)) or start_count < 1):
+        raise ValueError("start_count must be a positive integer")
+
+    scale = x.std(axis=0)
+    scale[scale == 0] = 1.0
+    standardized = (x - x.mean(axis=0)) / scale
+    initializations = []
+    n = len(x)
+    target_mass = min_effective_fraction * n
+
+    for start in range(start_count):
+        if k == 1:
+            responsibility = np.ones((n, 1), dtype=float)
+        else:
+            model = KMeans(n_clusters=k, n_init=1,
+                           random_state=SEED+start).fit(standardized)
+            squared_distances = model.transform(standardized) ** 2
+            nearest_squared_distance = squared_distances.min(axis=1)
+            temperature = float(np.median(nearest_squared_distance))
+            if not np.isfinite(temperature) or temperature <= 0:
+                positive = nearest_squared_distance[nearest_squared_distance > 0]
+                temperature = float(np.median(positive)) if len(positive) else 1.0
+            logits = -squared_distances / (2.0 * temperature)
+            logits -= logits.max(axis=1, keepdims=True)
+            responsibility = np.exp(logits)
+            responsibility /= responsibility.sum(axis=1, keepdims=True)
+
+            current_minimum = float(responsibility.sum(axis=0).min())
+            if current_minimum < target_mass:
+                uniform_mass = n / k
+                mixing = (target_mass - current_minimum) / (uniform_mass - current_minimum)
+                responsibility = ((1.0 - mixing) * responsibility + mixing / k)
+                responsibility /= responsibility.sum(axis=1, keepdims=True)
+
+        initializations.append(responsibility)
+    return initializations
+
+
+def gaussian_initial_parameters(x, initialization, spec):
+    """Return GMM initial parameters from hard labels or soft responsibilities."""
+    x = np.asarray(x, dtype=float)
+    if x.ndim != 2:
+        raise ValueError("GMM initialization data must be a matrix")
     n, d = x.shape
-    counts = np.bincount(labels, minlength=spec.k)
-    if (counts == 0).any():
+    initialization = np.asarray(initialization)
+    if initialization.ndim == 1:
+        if (not np.issubdtype(initialization.dtype, np.integer)
+                or len(initialization) != n
+                or np.any(initialization < 0) or np.any(initialization >= spec.k)):
+            raise ValueError("Hard initialization labels must be valid component indices")
+        responsibility = np.eye(spec.k)[initialization]
+    elif initialization.ndim == 2:
+        responsibility = np.asarray(initialization, dtype=float)
+        if (responsibility.shape != (n, spec.k)
+                or not np.isfinite(responsibility).all()
+                or np.any(responsibility < 0)
+                or not np.allclose(responsibility.sum(axis=1), 1.0,
+                                   rtol=1e-8, atol=1e-10)):
+            raise ValueError("Soft initial responsibilities must be finite, nonnegative, and row-normalized")
+    else:
+        raise ValueError("Initialization must be labels or an N-by-K responsibility matrix")
+
+    masses = responsibility.sum(axis=0)
+    if np.any(masses <= 0):
         raise FloatingPointError("Empty initialization group")
-    weights = counts/n
-    means = np.array([x[labels == j].mean(axis=0) for j in range(spec.k)])
-    centered = [x[labels == j]-means[j] for j in range(spec.k)]
+    weights = masses/n
+    means = responsibility.T @ x / masses[:, None]
+    centered = x[:, None, :] - means[None, :, :]
     reg = spec.regularization
     if spec.covariance in ("diag", "spherical"):
-        covariances = np.array([(block**2).mean(axis=0)+reg for block in centered])
+        covariances = (np.einsum("nk,nkd->kd", responsibility, centered**2)
+                       / masses[:, None] + reg)
         if spec.covariance == "spherical":
             covariances = covariances.mean(axis=1)
         precision = 1/covariances
     elif spec.covariance == "tied":
-        covariance = sum(block.T @ block for block in centered)/n+reg*np.eye(d)
+        covariance = (np.einsum("nk,nki,nkj->ij", responsibility, centered, centered)
+                      / n + reg*np.eye(d))
         precision = np.linalg.inv(covariance)
     else:
-        covariance = [block.T @ block/len(block)+reg*np.eye(d) for block in centered]
+        covariance = (np.einsum("nk,nki,nkj->kij", responsibility, centered, centered)
+                      / masses[:, None, None] + reg*np.eye(d))
         precision = np.array([np.linalg.inv(cov) for cov in covariance])
     return weights, means, precision
 
 
-def fit_candidate(x, spec, initializations, warm=None):
-    """Ten starts; rejected starts never participate in selecting a fit."""
+def fit_candidate(x, spec, initializations, warm=None, *, start_count=STARTS, on_start=None):
+    """Rejected starts never participate in selecting a fit."""
     y, u = polar(x)
     gaussian, cylindrical = initializations
     diagnostics, acceptable = [], []
     begun = time.monotonic()
-    for start in range(STARTS):
+    for start in range(start_count):
+        if on_start is not None:
+            on_start(start)
         row = dict(start=start, accepted=False, status="error", iterations=0,
                    train_mean_loglik=None, warning="")
         try:
@@ -447,7 +529,7 @@ def fit_candidate(x, spec, initializations, warm=None):
                 # than incorrectly asserting strict monotonicity for ridge GMMs.
                 ll = float(model.score(x))
             else:
-                use_warm = spec.family == "Linked" and warm is not None and start == STARTS-1
+                use_warm = spec.family == "Linked" and warm is not None and start == start_count-1
                 model = fit_cylinder(y, u, spec.family == "Linked",
                                      responsibilities=None if use_warm else cylindrical[start],
                                      warm=warm if use_warm else None)
