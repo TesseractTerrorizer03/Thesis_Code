@@ -16,6 +16,7 @@ PROJECT = ROOT.parent
 sys.path.insert(0,str(PROJECT/'GMM'))
 import size_direction_experiment as baseline
 import kent_numerics as numerical
+from cylindrical_init import fit_error_status
 
 GRID = (1,3,6,10)
 SHAPE_FTOL = 1e-10
@@ -158,7 +159,8 @@ def constraints(fit):
     return True
 
 
-def fit_kent(x,linked,responsibility=None,warm=None,max_iter=baseline.MAX_ITER):
+def fit_kent(x,linked,responsibility=None,warm=None,max_iter=baseline.MAX_ITER,*,frame_optimizer=None):
+    frame_optimizer = optimize_frame if frame_optimizer is None else frame_optimizer
     y,u=baseline.polar(x);n,d=u.shape
     if warm is None:
         vfit=baseline.cylinder_m_step(y,u,responsibility,linked)
@@ -185,7 +187,7 @@ def fit_kent(x,linked,responsibility=None,warm=None,max_iter=baseline.MAX_ITER):
         fit['variance']=max(float(np.sum(r*residual**2)/n),baseline.VAR_FLOOR)
         frame_diagnostics=[]
         for j in range(len(mass)):
-            fit['frame'][j],diagnostic=optimize_frame(fit['frame'][j],means[j],seconds[j],fit['kappa'],fit['lambda'][j])
+            fit['frame'][j],diagnostic=frame_optimizer(fit['frame'][j],means[j],seconds[j],fit['kappa'],fit['lambda'][j])
             frame_diagnostics.append(diagnostic)
         shape=optimize_shape(fit,means,seconds,mass/n)
         refresh(fit)
@@ -198,7 +200,7 @@ def fit_kent(x,linked,responsibility=None,warm=None,max_iter=baseline.MAX_ITER):
             if gain < -1e-8:raise FloatingPointError(f'Decreasing GEM likelihood {gain}')
         if not np.isfinite(gain):raise FloatingPointError('Nonfinite GEM likelihood')
         history.append(float(ll_new.mean()));times.append(time.perf_counter()-began)
-        inner.append(dict(iteration=iteration,shape=shape,frames=frame_diagnostics))
+        inner.append(dict(iteration=iteration,gain=gain,shape=shape,frames=frame_diagnostics))
         r=r_new
         if abs(gain)<baseline.TOL:
             # Failed internal solvers are not silently called outer convergence.
@@ -224,8 +226,8 @@ def fit_kent(x,linked,responsibility=None,warm=None,max_iter=baseline.MAX_ITER):
 def candidate(x,linked,initializations,vmf=None,unlinked=None,progress=print):
     numerical.reset_stats();began=time.perf_counter()
     rows=[];accepted=[];rejected=[];k=initializations[0].shape[1]
-    for start in range(baseline.STARTS):
-        warm=None;origin='matched initialization'
+    for start in range(len(initializations)):
+        warm=None;origin='cylindrical K-means'
         if start==8 and linked and unlinked is not None:
             warm=copy.deepcopy(unlinked);warm['coef'][:,1:]=0;origin='unlinked Kent'
         if start==9 and vmf is not None:
@@ -244,7 +246,8 @@ def candidate(x,linked,initializations,vmf=None,unlinked=None,progress=print):
             if row['accepted']:accepted.append((row['train_mean_loglik'],fit,start))
             else:rejected.append((row['train_mean_loglik'],fit,start))
         except (ValueError,FloatingPointError,np.linalg.LinAlgError,AssertionError) as err:
-            row['status']=f'{type(err).__name__}: {err}'
+            row['error']=f'{type(err).__name__}: {err}'
+            row['status']=fit_error_status(row['error'])
         row['elapsed_seconds']=time.perf_counter()-started
         row['normalizer']={key:numerical.STATS[key]-before_stats[key] for key in ('calls','seconds','nodes','failures')}
         rows.append(row)

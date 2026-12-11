@@ -1,0 +1,2 @@
+# Additional dependency for the existing Thesis/GMM/.venv environment.
+geomstats==2.8.0

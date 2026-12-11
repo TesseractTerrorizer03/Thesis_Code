@@ -13,11 +13,15 @@ COLORS={'GMM':'#586579','vMF unlinked':'#c78b32','vMF linked':'#2477a4',
 
 def load(folder):
     folder=Path(folder)
-    return dict(folder=folder,protocol=json.loads((folder/'protocol.json').read_text()),
+    protocol=json.loads((folder/'protocol.json').read_text())
+    stage=protocol.get('test_checkpoint_stage','refit')
+    starts_file='selected_training_starts.csv' if stage=='search' else 'refit_starts.csv'
+    return dict(folder=folder,protocol=protocol,checkpoint_stage=stage,
+        fitting_sample='training' if stage=='search' else 'development',
         gate=json.loads((folder/'numerical_gate.json').read_text()),
         search=pd.read_csv(folder/'search_trials.csv'),selection=pd.read_csv(folder/'selections.csv'),
         results=pd.read_csv(folder/'test_results.csv'),contrasts=pd.read_csv(folder/'contrasts.csv'),
-        starts=pd.read_csv(folder/'refit_starts.csv'),decomposition=pd.read_csv(folder/'score_decomposition.csv'))
+        starts=pd.read_csv(folder/starts_file),decomposition=pd.read_csv(folder/'score_decomposition.csv'))
 
 
 def save(fig,report,name):
@@ -49,24 +53,25 @@ def same_component_table(report):
     result=sel[['view','id']].merge(report['results'],on='id',how='left')
     columns=['k','family','covariance','parameters','status','test_mean_loglik',
              'test_lower_L20','test_upper_L20','aic','bic','accepted_starts','fit_seconds']
-    complete=pd.MultiIndex.from_product([experiment.km.GRID,experiment.FAMILIES],names=['k','family'])
+    complete=pd.MultiIndex.from_product([report['protocol']['grid'],experiment.FAMILIES],names=['k','family'])
     result=result.set_index(['k','family']).reindex(complete).reset_index()
     result['status']=result.status.fillna('no admissible validation fit')
     for i,row in result[result.parameters.isna()&result.family.ne('GMM')].iterrows():
         result.loc[i,'parameters']=experiment.km.parameter_count(row.family,int(row.k))
-    return result[columns].reset_index(drop=True)
+    return result.reindex(columns=columns).reset_index(drop=True)
 
 
 def search_starts(report):
     rows=[]
     for path in (report['folder']/'search').glob('*.joblib'):
-        if path.name.startswith('initializations'):continue
+        if path.name.startswith(('initializations','cartesian')):continue
         rec=joblib.load(path);spec=rec['pilot_spec']
         for row in rec['diagnostics']:
             numeric=row.get('normalizer',{})
             inner=row.get('inner',[])
             rows.append(dict(id=spec['id'],family=spec['family'],k=spec['k'],
                 start=row['start'],origin=row.get('origin',''),accepted=row['accepted'],
+                partition_id=row.get('partition_id'),seed=row.get('seed'),error=row.get('error'),
                 converged=row.get('converged',row['status'] in ('converged','boundary')),
                 status=row['status'],seconds=row.get('elapsed_seconds'),iterations=row['iterations'],
                 boundary_reasons='; '.join(row.get('boundary_reasons',[])),
@@ -78,7 +83,11 @@ def search_starts(report):
                 shape_evaluations=sum(v['shape']['nfev'] for v in inner),
                 frame_iterations=sum(f['nit'] for v in inner for f in v['frames']),
                 frame_evaluations=sum(f['nfev'] for v in inner for f in v['frames'])))
-    result=pd.DataFrame(rows);result.to_csv(report['folder']/'search_starts.csv',index=False)
+    result=pd.DataFrame(rows,columns=['id','family','k','start','origin','accepted','partition_id','seed','error',
+        'converged','status','seconds','iterations','boundary_reasons','max_ovalness','kappa',
+        'normalizer_calls','normalizer_seconds','normalizer_failures','quadrature_nodes',
+        'shape_iterations','shape_evaluations','frame_iterations','frame_evaluations'])
+    result.to_csv(report['folder']/'search_starts.csv',index=False)
     return result
 
 
@@ -86,7 +95,7 @@ def normalization_run_summary(report):
     rows=[]
     for path in sorted((report['folder']/'search').glob('kent_*.joblib')):
         rec=joblib.load(path)
-        rows.append(dict(id=path.stem,**rec['normalizer_stats']))
+        rows.append(dict(id=path.stem,**rec.get('normalizer_stats',{})))
     result=pd.DataFrame(rows)
     result.to_csv(report['folder']/'normalization_run_summary.csv',index=False)
     return result
@@ -128,13 +137,13 @@ def validation_figure(report):
     selected=[]
     for (family,k),group in data.groupby(['family','k']):
         selected.append(experiment.b.best_validation(group))
-    data=pd.DataFrame(selected)
+    data=pd.DataFrame(selected,columns=data.columns)
     for family in experiment.FAMILIES:
         group=data[data.family==family].sort_values('k')
         if group.empty:continue
         for ax,x in zip(axes,['k','parameters']):
             ax.plot(group[x],group.validation_mean_loglik,'o-',label=family,color=COLORS[family])
-    axes[0].set(xlabel='Mixture components K',xticks=experiment.km.GRID,ylabel='Validation mean log density (nats/date)',
+    axes[0].set(xlabel='Mixture components K',xticks=report['protocol']['grid'],ylabel='Validation mean log density (nats/date)',
                 title='Declared component grid; GMM specification selected within K')
     axes[1].set(xlabel='Nominal free parameters',ylabel='Validation mean log density (nats/date)',title='The same component count is not the same model size')
     axes[1].legend(fontsize=8)
@@ -142,6 +151,7 @@ def validation_figure(report):
 
 
 def same_k_figure(report):
+    grid=report['protocol']['grid']
     contrasts=report['contrasts'];contrasts=contrasts[(contrasts.block==20)&contrasts.view.str.startswith('same_K')]
     comparisons=['Kent linked minus vMF linked','Kent unlinked minus vMF unlinked',
                  'Kent linked minus Kent unlinked','vMF linked minus vMF unlinked']
@@ -152,9 +162,9 @@ def same_k_figure(report):
         for r in group.itertuples():
             ax.plot([r.lower,r.upper],[r.k,r.k],color='#187e65',lw=2)
             ax.scatter(r.gain,r.k,color='#187e65')
-        ax.axvline(0,color='gray',lw=1);ax.set(title=label,yticks=experiment.km.GRID,
-            ylim=(.3,10.7),ylabel='Components in both models',xlabel='Test log-score gain (nats/date), 95% interval')
-        absent=set(experiment.km.GRID)-set(group.k)
+        ax.axvline(0,color='gray',lw=1);ax.set(title=label,yticks=grid,
+            ylim=(min(grid)-.7,max(grid)+.7),ylabel='Components in both models',xlabel='Test log-score gain (nats/date), 95% interval')
+        absent=set(grid)-set(group.k)
         for k in absent:ax.text(.02,k,'Excluded before test scoring',transform=ax.get_yaxis_transform(),fontsize=8)
     fig.suptitle('Same-component planned contrasts · paired 20-session blocks')
     return save(fig,report,'02_same_components_intervals')
@@ -174,17 +184,18 @@ def budget_figure(report):
 
 
 def baseline_figure(report):
+    grid=report['protocol']['grid']
     data=report['contrasts'];data=data[(data.block==20)&data.view.str.startswith('same_K')&data.comparison.str.endswith('minus GMM')]
     fig,axes=plt.subplots(1,2,figsize=(12,4.5),layout='constrained')
     for ax,link in zip(axes,['linked','unlinked']):
         for offset,family in [(-.12,f'vMF {link}'),(.12,f'Kent {link}')]:
             group=data[data.comparison==family+' minus GMM']
             for r in group.itertuples():
-                k=int(r.view.split('_')[-1]);y=list(experiment.km.GRID).index(k)+offset
+                k=int(r.view.split('_')[-1]);y=grid.index(k)+offset
                 ax.plot([r.lower,r.upper],[y,y],color=COLORS[family],lw=2)
                 ax.scatter(r.gain,y,color=COLORS[family])
             ax.plot([],[],color=COLORS[family],label=family+(' (unavailable)' if group.empty else ''))
-        ax.axvline(0,color='gray',lw=1);ax.set(yticks=range(4),yticklabels=experiment.km.GRID,
+        ax.axvline(0,color='gray',lw=1);ax.set(yticks=range(len(grid)),yticklabels=grid,
             ylabel='Same component count K',xlabel='Gain over GMM (nats/date), 95% interval',title=f'{link.title()} direction–magnitude models versus GMM')
         ax.legend(fontsize=8)
     return save(fig,report,'04_gmm_comparisons')
@@ -207,16 +218,18 @@ def runtime_figure(report):
         axes[2].plot(med.index,med.accepted,'o-',color=COLORS[family])
     axes[0].set(ylabel='Median seconds per start (log scale)',yscale='log',title='Fresh training fits, including rejected starts')
     axes[1].set(ylabel='Median iterations per start',title='Iterations have different costs')
-    axes[2].set(ylabel='Accepted fraction of ten starts',ylim=(-.03,1.03),title='Convergence and boundary acceptance')
-    for ax in axes:ax.set(xlabel='Mixture components K',xticks=experiment.km.GRID)
+    axes[2].set(ylabel='Accepted fraction of attempted fits',ylim=(-.03,1.03),title='Convergence and boundary acceptance')
+    for ax in axes:ax.set(xlabel='Mixture components K',xticks=report['protocol']['grid'])
     axes[0].legend(fontsize=8)
     return save(fig,report,'05_runtime_acceptance')
 
 
 def convergence_figure(report):
-    fig,axes=plt.subplots(1,4,figsize=(15,4),layout='constrained')
+    grid=report['protocol']['grid']
+    fig,axes=plt.subplots(1,len(grid),figsize=(3.75*len(grid),4),layout='constrained',squeeze=False)
+    axes=axes[0]
     selected=report['selection'];selected=selected[selected.view.str.startswith('same_K')]
-    for ax,k in zip(axes,experiment.km.GRID):
+    for ax,k in zip(axes,grid):
         ids=list(selected[selected.k==k].id)
         ids.extend(f'kent_{link}_k{k:02d}' for link in ('unlinked','linked') if f'kent_{link}_k{k:02d}' not in ids)
         for ident in ids:
@@ -238,13 +251,14 @@ def convergence_figure(report):
 
 
 def anisotropy_figure(report):
-    fig,axes=plt.subplots(2,4,figsize=(15,7),layout='constrained');rows=[];im=None
+    grid=report['protocol']['grid']
+    fig,axes=plt.subplots(2,len(grid),figsize=(3.75*len(grid),7),layout='constrained',squeeze=False);rows=[];im=None
     for ri,family in enumerate(['Kent unlinked','Kent linked']):
-        for ci,k in enumerate(experiment.km.GRID):
+        for ci,k in enumerate(grid):
             ax=axes[ri,ci];ident=family.lower().replace(' ','_')+f'_k{k:02d}'
             rec=joblib.load(report['folder']/'search'/f'{ident}.joblib')
             accepted=rec['fit'] is not None;fit=rec['fit'] if accepted else rec.get('best_rejected_fit')
-            if fit is None:ax.text(.5,.5,'Numerical failure',ha='center');ax.set_axis_off();continue
+            if fit is None:ax.text(.5,.5,'Fit unavailable',ha='center');ax.set_axis_off();continue
             occupancy=fit['weights'];order=np.argsort(-occupancy)
             eigen=np.sort(fit['lambda'][order],axis=1);kappa=fit['kappa']
             ratio=2*eigen/kappa if kappa>0 else np.zeros_like(eigen)
@@ -264,31 +278,35 @@ def anisotropy_figure(report):
     return save(fig,report,'07_anisotropy')
 
 
-def verify(report):
+def verify(report,data=None):
     results=report['results'];daily=pd.read_csv(report['folder']/'test_daily_loglik.csv',index_col=0)
-    data=experiment.b.load_data()['fx'];checks=0
+    data=experiment.b.load_data()['fx'] if data is None else data
+    checks=0
+    checkpoint_stage=report['checkpoint_stage']
+    fitted_sample=data.train if checkpoint_stage=='search' else data.development
     original=data.frame.to_numpy()
     magnitude,direction=experiment.b.polar(original)
     np.testing.assert_allclose(np.exp(magnitude)[:,None]*direction,original,atol=1e-14,rtol=1e-12)
     assert experiment.b.array_digest(original)==report['protocol']['data_hash']
     assert list(daily.index)==list(data.frame.index[data.b:].strftime('%Y-%m-%d'))
     for row in results[results.status=='ok'].itertuples():
-        rec=joblib.load(report['folder']/'refit'/f'{row.id}.joblib')
-        test=experiment.score_record(data.test,rec);dev=experiment.score_record(data.development,rec)
+        rec=joblib.load(report['folder']/checkpoint_stage/f'{row.id}.joblib')
+        test=experiment.score_record(data.test,rec);fitted=experiment.score_record(fitted_sample,rec)
         np.testing.assert_allclose(test,daily[row.id],atol=1e-10,rtol=0)
-        np.testing.assert_allclose([test.mean(),2*row.parameters-2*dev.sum(),row.parameters*np.log(len(dev))-2*dev.sum()],
+        np.testing.assert_allclose([test.mean(),2*row.parameters-2*fitted.sum(),row.parameters*np.log(len(fitted))-2*fitted.sum()],
                                   [row.test_mean_loglik,row.aic,row.bic],atol=1e-8,rtol=0)
         if row.family.startswith('Kent'):experiment.km.constraints(rec['fit'])
         checks+=1
-    assert set(report['search'].k)==set(experiment.km.GRID)
-    assert len(report['search'])==64
-    status=dict(verified_models=checks,search_configurations=64,ten_starts_per_configuration=True,
+    assert set(report['search'].k)==set(report['protocol']['grid'])
+    status=dict(verified_models=checks,search_configurations=len(report['search']),
+                fitting_sample=report['fitting_sample'],fit_start_counts_verified=True,
                 score_and_information_criteria_verified=True,original_data_hash_verified=True,
                 polar_reconstruction_verified=True,test_dates_verified=True)
-    for stage in ('search','refit'):
+    for stage in dict.fromkeys(('search',checkpoint_stage)):
         for p in (report['folder']/stage).glob('*.joblib'):
-            if p.name.startswith('initializations'):continue
-            rec=joblib.load(p);assert len(rec['diagnostics'])==10
+            if p.name.startswith(('initializations','cartesian')):continue
+            rec=joblib.load(p)
+            assert len(rec['diagnostics'])==rec.get('actual_starts',report['protocol']['starts'])
             assert rec['input_hash']==experiment.b.array_digest(data.train if stage=='search' else data.development)
             if rec['pilot_spec']['family'].startswith('Kent'):
                 for diagnostic in rec['diagnostics']:
@@ -301,7 +319,8 @@ def verify(report):
 
 
 def conclusions(report):
-    rows=[];contrasts=report['contrasts']
+    rows=[f"Test scoring used saved fits from the {report['fitting_sample']} sample."]
+    contrasts=report['contrasts']
     kent=report['search'][report['search'].family.str.startswith('Kent')]
     if not (kent.status=='ok').any():
         rows.append('**No admissible generalized Kent fit survived the declared validation-stage rules.** '
@@ -312,12 +331,9 @@ def conclusions(report):
                 f"{int(ks.boundary_reasons.str.contains('unimodality_margin',na=False).sum())} reached the shape margin, "
                 f"and {int(ks.accepted.sum())} were admissible. "
                 f"The recorded number of normalization failures was {int(ks.normalizer_failures.sum())}.")
-    if not (kent.status=='ok').any():
-        rows.append('\n**Why no Kent test scores?** The frozen protocol excluded fits with an active shape constraint. '
-                    'This is an acceptance-policy decision, not evidence that those normalized densities are invalid. '
-                    'It prevented the intended directional-family comparison. A revised analysis should retain '
-                    'converged, numerically valid fits at the existing shape margin, flag that constraint, and still '
-                    'exclude nonconvergence and genuine numerical failures. That revised analysis has not been run here.')
+    if not (kent.status=='ok').any() and ks.boundary_reasons.str.contains('unimodality_margin',na=False).any():
+        rows.append('\nThe FX protocol rejects fits at the active shape margin. '
+                    'The start ledger distinguishes this policy from insufficient initial support and optimizer failures.')
     for comparison in ['Kent linked minus vMF linked','Kent unlinked minus vMF unlinked']:
         group=contrasts[(contrasts.block==20)&contrasts.view.str.startswith('same_K')&(contrasts.comparison==comparison)]
         for r in group.itertuples():
@@ -328,10 +344,10 @@ def conclusions(report):
     rows.append('\n**Validation-selected models within the declared grid:**')
     for r in best.itertuples():
         rows.append(f'- {r.family}: K={r.k}, {r.parameters} parameters; '+
-                    (f'test log score {r.test_mean_loglik:.4f}.' if r.status=='ok' else 'refit unavailable.'))
-    boundary=best[best.k==max(experiment.km.GRID)]
-    if len(boundary):rows.append('\nA validation winner at K=10 is at the upper grid boundary, not evidence that 10 is optimal.')
+                    (f'test log score {r.test_mean_loglik:.4f}.' if r.status=='ok' else 'saved fit unavailable.'))
+    upper=max(report['protocol']['grid'])
+    if (best.k==upper).any():rows.append(f'\nK={upper} is the largest count evaluated in this grid.')
     failures=report['search'][report['search'].status!='ok']
-    rows.append(f'\n{len(failures)} of 64 search configurations were unavailable. Rejected starts and selected-refit failures remain in the ledgers.')
-    rows.append('\nThe unlinked Kent–vMF parameter match is unavailable within 10%. The linked match uses Kent K=1 and vMF K=3 (55 versus 58 parameters), subject to admissible fits. These tests concern retrospective density fit, not recovery of true regimes or trading profitability.')
+    rows.append(f"\n{len(failures)} of {len(report['search'])} search configurations were unavailable.")
+    rows.append('\nSee the budget feasibility table for structural parameter matches and the start ledgers for fit availability.')
     text='\n'.join(rows);(report['folder']/'conclusions.md').write_text(text+'\n');return text

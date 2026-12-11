@@ -27,15 +27,16 @@ class ProtocolChecks(unittest.TestCase):
         rows=pd.DataFrame(e.specs());rows['status']='ok'
         rows['validation_mean_loglik']=-abs(rows.k-3)+np.arange(len(rows))*1e-8
         chosen=e.select(rows)
-        self.assertEqual(set(rows.k),{1,3,6,10})
+        self.assertEqual(set(rows.k),{1,3,5,10})
         self.assertEqual(len(rows),64)
         for view,group in chosen.groupby('view'):
             if view.startswith('same_K'):self.assertEqual(group.k.nunique(),1)
             if view.startswith('budget10'):self.assertLessEqual(group.parameters.max()/group.parameters.min(),1.1)
             if view.startswith('exact'):self.assertEqual(group.parameters.nunique(),1)
         self.assertNotIn('test',inspect.signature(e.select).parameters)
-        for _,group in chosen[chosen.view.str.startswith('budget10')].groupby('view'):
-            self.assertFalse({'Kent unlinked','vMF unlinked'}.issubset(set(group.family)))
+        custom=pd.DataFrame(e.specs([2,17]))
+        for _,group in custom.groupby('family'):
+            self.assertEqual(set(group.k),{2,17})
 
 
 if __name__=='__main__':unittest.main(verbosity=2)

@@ -12,7 +12,7 @@ import time
 import numpy as np
 from scipy.integrate import quad
 from scipy.optimize import brentq
-from scipy.special import erfc, gammaln, ive
+from scipy.special import erfc, gammaln, ive, logsumexp, roots_jacobi
 
 MARGIN = 1e-6
 LOGZ_TOL = 1e-10
@@ -157,3 +157,25 @@ def reference_normalizer(kappa, lam):
             return float((len(a)/2-1)*np.log(np.pi)+c+logh0+np.log(2*total)), error
         stop *= 2
     raise FloatingPointError('Independent contour tail did not settle')
+
+
+def direct_sphere_log_normalizer(kappa, lam):
+    """Independent tensor quadrature for the S² and S³ numerical gates."""
+    lam = validate(kappa, lam)
+    dimension = len(lam) + 1
+    if dimension not in (3, 4):
+        raise ValueError("Direct quadrature supports ambient dimensions 3 and 4.")
+    t, weights = (np.polynomial.legendre.leggauss(160) if dimension == 3
+                  else roots_jacobi(160, .5, .5))
+    phi = 2*np.pi*np.arange(256)/256
+    pair = lam[-2]*np.cos(phi)**2 + lam[-1]*np.sin(phi)**2
+    if dimension == 3:
+        quadratic = pair
+        angular_weights = np.full(len(phi), 2*np.pi/len(phi))
+    else:
+        s, inner_weights = np.polynomial.legendre.leggauss(96)
+        quadratic = (lam[0]*s[:, None]**2 + (1-s[:, None]**2)*pair).ravel()
+        angular_weights = np.repeat(inner_weights*2*np.pi/len(phi), len(phi))
+    log_terms = (kappa*t[:, None] + (1-t[:, None]**2)*quadratic[None, :]
+                 + np.log(weights[:, None]) + np.log(angular_weights[None, :]))
+    return float(logsumexp(log_terms))
